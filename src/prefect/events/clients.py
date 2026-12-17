@@ -332,30 +332,37 @@ class PrefectEventsClient(EventsClient):
         # Lets one task at a time send, checkpoint or reconnect, so tasks that
         # share this client don't each replace the connection after it drops.
         self._lock = asyncio.Lock()
-        await check_server_version(self._api_url, logger, raise_on_error=False)
-        # Ensure at least one connection attempt even if reconnection_attempts is negative
-        max_attempts = max(1, self._reconnection_attempts + 1)
-        for i in range(max_attempts):
-            try:
-                await self._reconnect()
-                break
-            except RETRYABLE_EXCEPTIONS as e:
-                logger.debug(
-                    "Initial connection attempt %s/%s failed: %s",
-                    i + 1,
-                    max_attempts,
-                    str(e),
-                )
-                if i == max_attempts - 1:
+        try:
+            await check_server_version(self._api_url, logger, raise_on_error=False)
+            # Ensure at least one connection attempt even if reconnection_attempts is negative
+            max_attempts = max(1, self._reconnection_attempts + 1)
+            for i in range(max_attempts):
+                try:
+                    await self._reconnect()
+                    break
+                except RETRYABLE_EXCEPTIONS as e:
+                    logger.debug(
+                        "Initial connection attempt %s/%s failed: %s",
+                        i + 1,
+                        max_attempts,
+                        str(e),
+                    )
+                    if i == max_attempts - 1:
+                        self._log_connection_error(e)
+                        raise
+                    if i > 2:
+                        await asyncio.sleep(1)
+                except Exception as e:
+                    # Non-retryable exceptions (config/permission issues) should
+                    # propagate immediately with a warning
                     self._log_connection_error(e)
                     raise
-                if i > 2:
-                    await asyncio.sleep(1)
-            except Exception as e:
-                # Non-retryable exceptions (config/permission issues) should
-                # propagate immediately with a warning
-                self._log_connection_error(e)
-                raise
+        except BaseException:
+            # A failed handshake or a cancellation can leave an upgraded
+            # websocket open even though this context manager never entered,
+            # so clean up the connection before propagating the error.
+            await self.__aexit__(None, None, None)
+            raise
         self._start_checkpoint_task()
         return self
 
