@@ -417,6 +417,79 @@ async def test_excluding_event_prefixes(
         assert not event.event.startswith("things.")
 
 
+async def test_prefix_filters_treat_wildcards_literally(
+    events_query_session: AsyncSession,
+) -> None:
+    """Regression test for https://github.com/PrefectHQ/prefect/issues/24469: a
+    prefix containing `_` or `%` must match literally, not as a LIKE wildcard."""
+    occurred = now("UTC")
+    received = [
+        ReceivedEvent(
+            occurred=occurred,
+            event=event,
+            resource={"prefect.resource.id": resource_id},
+            id=uuid4(),
+        )
+        for event, resource_id in [
+            ("acme_app.order.created", "acme_app.resource"),
+            ("acmeXapp.order.created", "acmeXapp.resource"),
+            ("acme%app.order.created", "acme%app.resource"),
+            ("acmeYapp.order.created", "acmeYapp.resource"),
+        ]
+    ]
+    await write_events(events_query_session, received)
+    occurred_range = EventOccurredFilter(
+        since=occurred - timedelta(minutes=1), until=occurred + timedelta(minutes=1)
+    )
+
+    events, _, _ = await query_events(
+        session=events_query_session,
+        filter=EventFilter(
+            occurred=occurred_range, event=EventNameFilter(prefix=["acme_app."])
+        ),
+    )
+    assert {event.event for event in events} == {"acme_app.order.created"}
+
+    events, _, _ = await query_events(
+        session=events_query_session,
+        filter=EventFilter(
+            occurred=occurred_range, event=EventNameFilter(prefix=["acme%app."])
+        ),
+    )
+    assert {event.event for event in events} == {"acme%app.order.created"}
+
+    events, _, _ = await query_events(
+        session=events_query_session,
+        filter=EventFilter(
+            occurred=occurred_range,
+            event=EventNameFilter(exclude_prefix=["acme_app."]),
+        ),
+    )
+    assert {event.event for event in events} == {
+        "acmeXapp.order.created",
+        "acme%app.order.created",
+        "acmeYapp.order.created",
+    }
+
+    events, _, _ = await query_events(
+        session=events_query_session,
+        filter=EventFilter(
+            occurred=occurred_range,
+            resource=EventResourceFilter(id_prefix=["acme_app."]),
+        ),
+    )
+    assert {event.resource.id for event in events} == {"acme_app.resource"}
+
+    events, _, _ = await query_events(
+        session=events_query_session,
+        filter=EventFilter(
+            occurred=occurred_range,
+            any_resource=EventAnyResourceFilter(id_prefix=["acme%app."]),
+        ),
+    )
+    assert {event.resource.id for event in events} == {"acme%app.resource"}
+
+
 async def test_excluding_event_names(
     events_query_session: AsyncSession,
     full_occurred_range: EventOccurredFilter,
