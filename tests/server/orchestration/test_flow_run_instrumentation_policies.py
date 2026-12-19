@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import AsyncExitStack
 from datetime import timedelta
 from typing import Any, Dict
@@ -106,6 +107,68 @@ async def test_instrumenting_a_flow_run_state_change(
             }
         )
     ]
+
+
+async def _drain_deferred_state_events() -> None:
+    """Let the event emission scheduled by the session's after-commit hook run."""
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+async def test_state_change_event_waits_for_the_transaction_to_commit(
+    session: AsyncSession,
+    flow_run: ORMFlowRun,
+    orchestration_parameters: Dict[str, Any],
+):
+    transition = (StateType.PENDING, StateType.RUNNING)
+    context = FlowOrchestrationContext(
+        initial_state=State(type=transition[0]),
+        proposed_state=State(type=transition[1]),
+        run=flow_run,
+        session=session,
+        parameters=orchestration_parameters,
+    )
+
+    AssertingEventsClient.reset()
+
+    async with InstrumentFlowRunStateTransitions(context, *transition):
+        await context.validate_proposed_state()
+
+    # nothing is published while the transaction is still open: an automation
+    # reacting to the event must find the flow run it names
+    assert AssertingEventsClient.last is None
+
+    await session.commit()
+    await _drain_deferred_state_events()
+
+    assert AssertingEventsClient.last
+    (state_event,) = AssertingEventsClient.last.events
+    assert state_event.event == "prefect.flow-run.Running"
+
+
+async def test_state_change_event_is_dropped_on_rollback(
+    session: AsyncSession,
+    flow_run: ORMFlowRun,
+    orchestration_parameters: Dict[str, Any],
+):
+    transition = (StateType.PENDING, StateType.RUNNING)
+    context = FlowOrchestrationContext(
+        initial_state=State(type=transition[0]),
+        proposed_state=State(type=transition[1]),
+        run=flow_run,
+        session=session,
+        parameters=orchestration_parameters,
+    )
+
+    AssertingEventsClient.reset()
+
+    async with InstrumentFlowRunStateTransitions(context, *transition):
+        await context.validate_proposed_state()
+
+    await session.rollback()
+    await _drain_deferred_state_events()
+
+    assert AssertingEventsClient.last is None
 
 
 @pytest.mark.parametrize(
